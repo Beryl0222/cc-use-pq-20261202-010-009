@@ -7,7 +7,8 @@ from typing import Iterable
 import numpy as np
 
 from .contracts import (
-    Transect, as_numeric, exact_keys, immutable, integer, real, require, tuple_of_names,
+    InvalidInput, Transect, as_numeric, exact_keys, immutable, integer, name, real, require,
+    tuple_of_names,
 )
 
 
@@ -119,26 +120,53 @@ class _Accumulator:
 
 
 def fit(scans: Iterable[Transect], channels: Iterable[str], *, min_samples: int = 5,
-        floor: float = 0.05, priors: dict[str, float] | None = None) -> Calibration:
+        floor: float = 0.05, priors: dict[str, float] | None = None,
+        stations: Iterable[str] | None = None) -> Calibration:
+    """按观测样本估计共同中心、尺度与权重。
+
+    ``stations`` 给出每条观测所归属的站点。同一站点可以贡献多条样带（例如
+    同一站的多次走测），这些抽样参与中心与离差的数值累计；但支持计数与
+    尺度自由度按去重后的站点计，重复抽样不会被当成几份独立支持。
+    """
     order = tuple_of_names(channels, "标定波段", 32)
     lower = real(floor, "尺度下限", 1e-6, 1e6)
     needed = integer(min_samples, "最少样本", 2, 1_000_000)
     priors = priors or {}
     require(set(priors).issubset(order), "先验权重指定了未登记波段")
     prior = np.array([real(priors.get(ch, 1.0), ch, 0, 1e7) for ch in order])
+    material = list(scans)
+    if stations is None:
+        groups = [scan.station for scan in material]
+        require(len(set(groups)) == len(groups), "标定使用了重复观察")
+        counts = None
+    else:
+        if isinstance(stations, str):
+            raise InvalidInput("站点归属须为名称列表")
+        try:
+            groups = [name(entry, "站点归属") for entry in stations]
+        except TypeError as exc:
+            raise InvalidInput("站点归属须为名称列表") from exc
+        require(len(groups) == len(material), "站点归属数量与观测不同")
+        counts = [set() for _ in order]
     work = {ch: _Accumulator() for ch in order}
-    seen: set[str] = set()
-    for scan in scans:
-        require(scan.station not in seen, f"标定使用了重复观察 {scan.station}")
-        seen.add(scan.station)
+    for scan, group in zip(material, groups, strict=True):
         for j, channel in enumerate(scan.channels):
             require(channel in work, f"标定样本带有未登记波段 {channel}")
-            work[channel].merge(scan.features[scan.valid[:, j], j])
-    counts = np.array([row.n for row in work.values()], dtype=np.int64)
+            live = scan.valid[:, j]
+            work[channel].merge(scan.features[live, j])
+            if counts is not None and np.any(live):
+                counts[order.index(channel)].add(group)
+    if counts is None:
+        # 既有口径：每条观测独立，计数为参与累计的有效数值个数。
+        totals = np.array([row.n for row in work.values()], dtype=np.int64)
+    else:
+        # 给定了站点归属：同站多条样带参与中心与离差，但只算一份支持。
+        totals = np.array([len(group) for group in counts], dtype=np.int64)
     centers = np.array([row.mean for row in work.values()])
     scales = np.array([
-        max(lower, np.sqrt(max(0.0, row.m2) / (row.n - 1))) if row.n >= needed else 1.0
+        # 离差用全部参与数值的自由度；重复走测会改变统计量本身。
+        max(lower, np.sqrt(max(0.0, row.m2) / (row.n - 1))) if row.n >= 2 else 1.0
         for row in work.values()
     ])
-    prior[counts < needed] = 0
-    return Calibration(order, centers, scales, prior, counts)
+    prior[totals < needed] = 0
+    return Calibration(order, centers, scales, prior, totals)

@@ -21,7 +21,8 @@ from .fieldcheck import Reference, compare, evaluate
 from .events import Window, crossing_probability
 from .sensitivity import Adjustment, directional
 from .learning import Training, read_state, train, write_state
-from .synthetic import batch_document, fit_document, winter
+from .review import Protocol, run_review
+from .synthetic import batch_document, fit_document, review_document, winter
 from .transport import Transport, transition
 
 
@@ -41,7 +42,9 @@ def _scenario(args: argparse.Namespace) -> int:
     }
     for key, value in samples.items():
         write_json(args.directory / key, value)
-    _report({"directory": str(args.directory), "files": sorted(samples), "kind": "合成数据"})
+    write_json(args.directory / "review.json", review_document(args.seed, args.count))
+    _report({"directory": str(args.directory), "files": sorted([*samples, "review.json"]),
+             "kind": "合成数据"})
     return 0
 
 
@@ -102,6 +105,13 @@ def _batch(args: argparse.Namespace) -> int:
         raise
     _report(contents)
     return 0
+
+
+def _review(args: argparse.Namespace) -> int:
+    protocol = Protocol.from_json(file_json(args.input))
+    output = run_review(protocol, args.directory, budget=args.budget)
+    _report(output)
+    return 0 if output["complete"] else 4
 
 
 def _audit(args: argparse.Namespace) -> int:
@@ -231,6 +241,11 @@ def _cli() -> argparse.ArgumentParser:
     sensitivity.add_argument("adjustment", type=Path)
     sensitivity.add_argument("--step", type=float, default=1e-5)
     sensitivity.set_defaults(run=_sensitivity)
+    review = modes.add_parser("review", help="按站点留出成对复核两套标定规程")
+    review.add_argument("input", type=Path)
+    review.add_argument("directory", type=Path)
+    review.add_argument("--budget", type=int, default=64 * 1024**2)
+    review.set_defaults(run=_review)
     return parser
 
 

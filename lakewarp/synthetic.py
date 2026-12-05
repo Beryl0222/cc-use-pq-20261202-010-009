@@ -1,7 +1,7 @@
 """合成多期观测与人工定位区间，便于离线体验。"""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 
 import numpy as np
 
@@ -71,8 +71,6 @@ def example_job(seed: int = 85, count: int = 42) -> Job:
 
 
 def batch_document(scenario: LakeSeason) -> dict:
-    from dataclasses import asdict
-
     pairs = []
     for example in scenario.samples:
         settings = asdict(scenario.preferences)
@@ -86,3 +84,53 @@ def fit_document(scenario: LakeSeason) -> dict:
     return {"anchor": scenario.anchor.to_json(), "calibration": scenario.calibration.to_json(),
             "samples": [{"scan": example.scan.to_json(), "weight": example.weight, "shift": example.shift}
                         for example in scenario.samples]}
+
+
+def review_document(seed: int = 85, count: int = 36, sites: int = 6) -> dict:
+    """两次走测、多个样带的人工锚点与两套支持不同的标定规则。"""
+    root = integer(seed, "样本种子", 0, 2**32 - 1)
+    size = integer(count, "合成样带长度", 12, 4096)
+    number = integer(sites, "合成站点数", 2, 12)
+    rng = np.random.default_rng(root)
+    names = ("反射", "偏振", "纹理")
+    base = np.linspace(0, 260, size)
+    anchor_values = _observed(base, 104.0, rng)
+    anchor_mask = np.ones(anchor_values.shape, dtype=bool)
+    anchor = Transect("初期", names, base, anchor_values, anchor_mask)
+    scans, shifts, labels = [], [], []
+    textured = max(1, number - 2)
+    for site in range(number):
+        # 最后两个站点不带纹理，取样规则的最低支持数会改变可用波段。
+        order = (2, 0, 1) if site < textured else (0, 1)
+        channels = tuple(names[j] for j in order)
+        for walk in range(2):
+            shift = 7.0 + 2.5 * site + 0.6 * walk
+            locations = base + shift + 1.4 * np.sin(base / (47 + site))
+            edge = 96.0 + 3.0 * site + 1.2 * walk
+            values = _observed(base, edge, rng)[:, order]
+            mask = np.ones(values.shape, dtype=bool)
+            if mask.shape[1] > 1:
+                mask[size // 3 + walk, 1] = False
+            station = f"样带{site+1}-{walk+1}"
+            scans.append(Transect(station, channels, locations, values, mask))
+            shifts.append(shift)
+            marks = tuple(Anchor(i, float(locations[i] - 14), float(locations[i] + 14))
+                          for i in range(0, size, max(1, size // 6)))
+            labels.append(Reference("人工判读", anchor.station, station, marks).to_json())
+    membership = {scan.station: f"站点{index//2+1}" for index, scan in enumerate(scans)}
+    sites_order = tuple(sorted({membership[scan.station] for scan in scans}))
+    flags = Settings(radius=36, min_weight=0.5)
+    return {
+        "anchor": anchor.to_json(),
+        "observations": [{"scan": scan.to_json(), "shift": shift}
+                         for scan, shift in zip(scans, shifts, strict=True)],
+        "membership": membership,
+        "references": labels,
+        "recipes": [
+            {"label": "宽支持", "min_samples": max(2, textured - 1), "floor": 0.05},
+            {"label": "紧支持", "min_samples": textured, "floor": 0.05},
+        ],
+        "sampling": {"rounds": number, "holdout": 1, "seed": root},
+        "settings": {field: getattr(flags, field) for field in flags.__dataclass_fields__},
+        "central": 0.9,
+    }
